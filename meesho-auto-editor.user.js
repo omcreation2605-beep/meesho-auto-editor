@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meesho Supplier Auto-Editor
 // @namespace    https://github.com/YOUR_USERNAME/YOUR_REPO
-// @version      0.2.0
+// @version      0.2.1
 // @description  Automates Meesho Supplier catalog editing with per-account progress isolation, 5% GST HSN alignment, 4-image Gemini vision SEO generation, and fixed attribute selections.
 // @author       YOUR_USERNAME
 // @match        https://supplier.meesho.com/*
@@ -103,9 +103,24 @@
     'home',
     'dashboard',
     'inventory',
+    'my inventory',
+    'out of stock',
+    'low stock',
     'orders',
     'returns',
     'payments',
+    'catalog uploads',
+    'catalog upload',
+    'image bulk upload',
+    'advertisements',
+    'promotions',
+    'price recommendation',
+    'product recommendations',
+    'quality dashboard',
+    'claims',
+    'warehouse',
+    'barcoded packaging',
+    'gst',
     'support',
     'notices',
     'settings',
@@ -115,6 +130,10 @@
     'account',
     'menu',
     'help',
+    'need help',
+    'search',
+    'new',
+    'beta',
   ]);
 
   let currentAccountKey = CONFIG.defaultAccountKey;
@@ -251,6 +270,73 @@
         const candidate = extractCandidateFromElement(node);
         if (candidate) return candidate;
       }
+    }
+
+    // 3. Top-left sidebar/header spatial scan (handles hashed MUI/Emotion classes like "SHREE ART(lace)")
+    const maxLeft = Math.max(360, window.innerWidth * 0.34);
+    const topLeftCandidates = [];
+    const textEls = document.querySelectorAll('div, span, p, h1, h2, h3, h4, h5, h6, a, button');
+
+    for (const el of textEls) {
+      if (!isElementVisible(el) || el.closest('#' + HUD_ID)) continue;
+      if (el.children.length > 2) continue;
+
+      const rect = el.getBoundingClientRect();
+      if (
+        rect.top < 0 ||
+        rect.top > 150 ||
+        rect.left < 0 ||
+        rect.left > maxLeft ||
+        rect.width < 24 ||
+        rect.width > maxLeft ||
+        rect.height < 12 ||
+        rect.height > 64
+      ) {
+        continue;
+      }
+
+      // Prefer direct text or single-line trimmed innerText
+      const rawText = String(el.innerText || el.textContent || '')
+        .split(/\r?\n/)[0]
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (rawText.length < 3 || rawText.length > 64) continue;
+      if (/^[\d\s.,₹%+-]+$/.test(rawText)) continue;
+      if (!isValidAccountCandidate(rawText)) continue;
+
+      const lower = rawText.toLowerCase();
+      if (
+        lower.includes('inventory') ||
+        lower.includes('out of stock') ||
+        lower.includes('orders') ||
+        lower.includes('returns') ||
+        lower.includes('catalog') ||
+        lower.includes('payment') ||
+        lower.includes('support') ||
+        lower.includes('notice') ||
+        lower.includes('upload') ||
+        lower.includes('download')
+      ) {
+        continue;
+      }
+
+      // Score candidates: higher preference for top-most header/sidebar brand/store text
+      let score = 0;
+      if (rect.top <= 96) score += 4;
+      if (rect.top <= 64) score += 2;
+      if (el.closest('aside, nav, header, [class*="sidebar" i], [class*="header" i]')) score += 3;
+      const fontWeight = parseInt(window.getComputedStyle(el).fontWeight || '400', 10);
+      if (fontWeight >= 500) score += 2;
+      if (/[A-Z]{2,}/.test(rawText) || /[()]/.test(rawText)) score += 2;
+      if (el.children.length === 0) score += 2;
+
+      topLeftCandidates.push({ text: rawText, score, top: rect.top });
+    }
+
+    if (topLeftCandidates.length > 0) {
+      topLeftCandidates.sort((a, b) => b.score - a.score || a.top - b.top);
+      return topLeftCandidates[0].text;
     }
 
     return '';
@@ -2183,36 +2269,241 @@
   // ==========================================================================
   // 7. AUTOMATION WORKFLOW (STEPS 1 -> 5)
   // ==========================================================================
+  let inventoryNavRetryCount = 0;
 
-  // Step 1: Navigate to Inventory via left sidebar
-  async function stepGoToInventory(runToken) {
-    setStatusMessage('Step 1: Navigating to Inventory...');
-    logInfo('Step 1: Looking for "Inventory" link in sidebar...');
+  function cleanSidebarNavText(raw) {
+    return String(raw || '')
+      .replace(/\b(out of stock|low stock|new|beta)\b/gi, ' ')
+      .replace(/\b\d+\+?\b/g, ' ')
+      .replace(/[*:]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
 
-    const inventoryLink = await waitForElement(
-      () => {
-        const byHref = Array.from(document.querySelectorAll('a[href*="/inventory"]')).find(
-          (el) => isElementVisible(el) && !isElementDisabled(el)
-        );
-        if (byHref) return byHref;
+  function isInventoryLabelElement(el) {
+    if (!el || !isElementVisible(el) || el.closest('#' + HUD_ID)) return false;
 
-        const sidebar =
-          document.querySelector('nav, aside, [class*="sidebar" i], [class*="drawer" i]') ||
-          document;
-        return findClickableByLabels(['Inventory', 'My Inventory'], sidebar);
-      },
-      runToken,
-      CONFIG.elementTimeoutMs,
-      'Inventory sidebar link'
-    );
-
-    if (!inventoryLink) {
-      throw new Error('Could not find "Inventory" button/link in the left sidebar.');
+    const aria = cleanSidebarNavText(el.getAttribute('aria-label'));
+    const testId = normalizeText(el.getAttribute('data-testid'));
+    if (aria === 'inventory' || aria === 'my inventory' || testId === 'inventory') {
+      return true;
     }
 
-    await humanDelay(runToken);
-    logInfo('Clicking "Inventory" sidebar link.');
-    safeClick(inventoryLink);
+    // Check direct text nodes first (e.g., <div>Inventory <span>Out of Stock</span></div>)
+    const directText = Array.from(el.childNodes)
+      .filter((n) => n.nodeType === Node.TEXT_NODE)
+      .map((n) => n.textContent || '')
+      .join(' ')
+      .trim();
+    if (directText && cleanSidebarNavText(directText) === 'inventory') {
+      return true;
+    }
+
+    // Check first line of innerText or cleaned full text (ignoring badges like "Out of Stock")
+    const inner = String(el.innerText || el.textContent || '').trim();
+    if (!inner || inner.length > 60) return false;
+
+    const firstLine = inner.split(/\r?\n/)[0].trim();
+    if (cleanSidebarNavText(firstLine) === 'inventory') {
+      return true;
+    }
+    if (cleanSidebarNavText(inner) === 'inventory') {
+      return true;
+    }
+
+    return false;
+  }
+
+  function resolveClickableSidebarRow(el, maxLeftBoundary) {
+    if (!el) return null;
+
+    // 1. Prefer an enclosing semantic clickable container if still compact & in left sidebar
+    const semantic = el.closest('a, button, li, [role="button"], [role="menuitem"], [tabindex]');
+    if (semantic && isElementVisible(semantic) && !semantic.closest('#' + HUD_ID)) {
+      const rect = semantic.getBoundingClientRect();
+      if (rect.height <= 96 && rect.width <= maxLeftBoundary + 80) {
+        return semantic;
+      }
+    }
+
+    // 2. Otherwise walk up 1-3 parent divs to find the nearest cursor:pointer row
+    let cursorNode = el;
+    for (let depth = 0; depth < 3 && cursorNode && cursorNode !== document.body; depth += 1) {
+      const style = window.getComputedStyle(cursorNode);
+      const rect = cursorNode.getBoundingClientRect();
+      if (
+        style.cursor === 'pointer' &&
+        rect.height <= 96 &&
+        rect.width <= maxLeftBoundary + 80
+      ) {
+        return cursorNode;
+      }
+      cursorNode = cursorNode.parentElement;
+    }
+
+    return el;
+  }
+
+  function findInventorySidebarElement() {
+    const maxLeft = Math.max(360, window.innerWidth * 0.35);
+
+    // Strategy 1: Direct <a href*="/inventory"> visible in left sidebar or page
+    const hrefLinks = Array.from(document.querySelectorAll('a[href*="/inventory"]')).filter(
+      (el) => isElementVisible(el) && !isElementDisabled(el) && !el.closest('#' + HUD_ID)
+    );
+    const leftHrefLink = hrefLinks.find((el) => el.getBoundingClientRect().left < maxLeft);
+    if (leftHrefLink) return leftHrefLink;
+    if (hrefLinks.length > 0) return hrefLinks[0];
+
+    // Strategy 2: Search inside sidebar / nav containers across a, button, li, div, span, p
+    const sidebarRoots = Array.from(
+      document.querySelectorAll(
+        'aside, nav, [role="navigation"], [class*="sidebar" i], [class*="drawer" i], [class*="left" i]'
+      )
+    ).filter((root) => {
+      if (!isElementVisible(root) || root.closest('#' + HUD_ID)) return false;
+      const rect = root.getBoundingClientRect();
+      return rect.left < maxLeft && rect.height >= 120;
+    });
+
+    for (const root of sidebarRoots) {
+      const nodes = Array.from(root.querySelectorAll('a, button, li, div, span, p')).filter(
+        (el) => !isElementDisabled(el) && isInventoryLabelElement(el)
+      );
+      if (nodes.length > 0) {
+        // Pick the deepest / tightest matching element, then resolve its clickable row
+        const tightest = nodes[nodes.length - 1];
+        return resolveClickableSidebarRow(tightest, maxLeft);
+      }
+    }
+
+    // Strategy 3: Document-wide fallback restricted to visible elements in left 35% of screen
+    const docMatches = Array.from(document.querySelectorAll('a, button, li, div, span, p')).filter(
+      (el) => {
+        if (isElementDisabled(el) || !isInventoryLabelElement(el)) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.left >= 0 && rect.left < maxLeft && rect.width < maxLeft && rect.height <= 96;
+      }
+    );
+
+    if (docMatches.length > 0) {
+      // Deduplicate nested ancestors to pick the tightest match
+      const leafMatches = docMatches.filter(
+        (el) => !docMatches.some((other) => other !== el && el.contains(other))
+      );
+      const chosen = leafMatches[0] || docMatches[0];
+      return resolveClickableSidebarRow(chosen, maxLeft);
+    }
+
+    return null;
+  }
+
+  function resolveDirectInventoryUrl() {
+    // 1. Check if any anchor in the DOM (even collapsed) already has an /inventory href
+    const anyLink = document.querySelector('a[href*="/inventory"]');
+    if (anyLink && anyLink.href) {
+      return anyLink.href;
+    }
+
+    // 2. Derive /inventory cleanly from the current Meesho panel URL prefix
+    const { origin, pathname } = window.location;
+    const panelPrefixMatch = pathname.match(
+      /^(\/panel\/v\d+\/new(?:\/[a-z0-9_-]+)?)\/(?:home|dashboard|orders|returns|payments|catalogs|notices|support|quality|claims|advertisements|promotions|settings|warehouse|gst)(?:\/|$)/i
+    );
+    if (panelPrefixMatch && panelPrefixMatch[1]) {
+      return origin + panelPrefixMatch[1] + '/inventory';
+    }
+
+    const v3Match = pathname.match(/^(\/panel\/v\d+\/new)(?:\/|$)/i);
+    if (v3Match && v3Match[1]) {
+      return origin + v3Match[1] + '/inventory';
+    }
+
+    return origin + '/panel/v3/new/inventory';
+  }
+
+  // Step 1: Navigate to Inventory via left sidebar (with click verification & smooth fallback)
+  async function stepGoToInventory(runToken) {
+    setStatusMessage('Step 1: Looking for "Inventory" in left sidebar...');
+    logInfo('Step 1: Searching left sidebar for "Inventory" navigation item...');
+
+    const inventoryEl = await waitForElement(
+      () => findInventorySidebarElement(),
+      runToken,
+      CONFIG.elementTimeoutMs,
+      'Inventory sidebar element'
+    );
+
+    if (inventoryEl) {
+      await humanDelay(runToken);
+      const tagInfo =
+        inventoryEl.tagName +
+        ' ("' +
+        String(inventoryEl.innerText || inventoryEl.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 40) +
+        '")';
+      logInfo('Clicking left sidebar Inventory element:', tagInfo);
+      safeClick(inventoryEl);
+
+      // Verify URL transitions to /inventory within 3.5s
+      const navigated = await waitForElement(
+        () => (window.location.pathname.toLowerCase().includes('/inventory') ? true : null),
+        runToken,
+        3500,
+        'navigation to /inventory'
+      );
+
+      if (navigated) {
+        inventoryNavRetryCount = 0;
+        logInfo('Successfully navigated to Inventory:', window.location.pathname);
+        return;
+      }
+
+      // If parent wrapper received click without triggering inner handler, try inner text node too
+      const innerSpan = Array.from(inventoryEl.querySelectorAll('a, button, span, div')).find(
+        (child) => isElementVisible(child) && cleanSidebarNavText(child.textContent) === 'inventory'
+      );
+      if (innerSpan && innerSpan !== inventoryEl) {
+        logInfo('URL not yet /inventory — dispatching click on inner Inventory label...');
+        safeClick(innerSpan);
+        const navigatedAfterInner = await waitForElement(
+          () => (window.location.pathname.toLowerCase().includes('/inventory') ? true : null),
+          runToken,
+          2500,
+          'navigation to /inventory after inner click'
+        );
+        if (navigatedAfterInner) {
+          inventoryNavRetryCount = 0;
+          return;
+        }
+      }
+    } else {
+      logWarn('Could not locate visible "Inventory" item in left sidebar after timeout.');
+    }
+
+    // Smooth retry or direct route navigation instead of crashing immediately
+    inventoryNavRetryCount += 1;
+    if (inventoryNavRetryCount <= 2) {
+      const targetUrl = resolveDirectInventoryUrl();
+      logWarn(
+        'Inventory click did not change URL yet (attempt ' +
+          inventoryNavRetryCount +
+          '/2). Navigating directly to: ' +
+          targetUrl
+      );
+      setStatusMessage('Step 1: Opening Inventory route directly...');
+      await humanDelay(runToken, 1200, 2200);
+      window.location.assign(targetUrl);
+      return;
+    }
+
+    inventoryNavRetryCount = 0;
+    throw new Error(
+      'Could not navigate to Inventory after clicking sidebar and direct route fallback.'
+    );
   }
 
   function findCatalogItems() {
@@ -2551,13 +2842,23 @@
     await humanDelay(runToken);
 
     const sidebarInventory =
-      Array.from(document.querySelectorAll('a[href*="/inventory"]')).find(isElementVisible) ||
-      findClickableByLabels(['Inventory', 'Back to Inventory']);
+      findInventorySidebarElement() || findClickableByLabels(['Back to Inventory', 'Inventory']);
 
     if (sidebarInventory) {
       safeClick(sidebarInventory);
+      const returned = await waitForElement(
+        () => (window.location.pathname.toLowerCase().includes('/inventory') ? true : null),
+        runToken,
+        3500,
+        'return to /inventory'
+      );
+      if (!returned) {
+        const directUrl = resolveDirectInventoryUrl();
+        logInfo('Navigating directly back to Inventory:', directUrl);
+        window.location.assign(directUrl);
+      }
     } else {
-      window.history.back();
+      window.location.assign(resolveDirectInventoryUrl());
     }
   }
 
@@ -2649,7 +2950,7 @@
     }, CONFIG.watchdogIntervalMs);
 
     logInfo(
-      'Loaded v0.2.0 | account="' +
+      'Loaded v0.2.1 | account="' +
         state.getAccountLabel() +
         '" (' +
         state.getStorageKey() +
